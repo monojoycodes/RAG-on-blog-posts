@@ -43,11 +43,61 @@ export async function getChunksByUrl(pageUrl, limit = 3) {
     return chunks.map(c => ({
       title: c.title,
       url: c.url,
+      pageType: c.pageType || 'page',
       text: c.text,
       score: 1.0
     }));
   } catch (err) {
     console.warn('[search.js] Failed to fetch page-specific chunks:', err.message);
+    return [];
+  }
+}
+
+/**
+ * Fetch relevant commercial/resource chunks (products, programs, bookings, events)
+ * to support helpful, non-pushy sales recommendations.
+ */
+export async function getCommercialChunks(query, limit = 2) {
+  if (!query) return [];
+  try {
+    const col = await getMongoCollection();
+    const keywords = query
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter(w => w.length > 3 && !['what', 'with', 'from', 'have', 'this', 'that', 'your', 'about', 'want', 'need', 'give', 'tell', 'please', 'does', 'more', 'some', 'class'].includes(w))
+      .slice(0, 4);
+
+    const filter = {
+      pageType: { $in: ['product', 'program', 'booking', 'event'] }
+    };
+
+    if (keywords.length > 0) {
+      const escaped = keywords.map(k => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+      filter.$or = [
+        { title: { $regex: escaped, $options: 'i' } },
+        { text: { $regex: escaped, $options: 'i' } }
+      ];
+    }
+
+    const chunks = await col.find(filter).limit(limit * 3).toArray();
+    const seenUrls = new Set();
+    const unique = [];
+    for (const c of chunks) {
+      if (seenUrls.has(c.url)) continue;
+      seenUrls.add(c.url);
+      unique.push({
+        title: c.title,
+        url: c.url,
+        pageType: c.pageType || 'product',
+        text: c.text,
+        score: 0.75
+      });
+      if (unique.length >= limit) break;
+    }
+    return unique;
+  } catch (err) {
+    console.warn('[search.js] Failed to fetch commercial chunks:', err.message);
     return [];
   }
 }
@@ -214,6 +264,7 @@ export async function searchIndex(query, limit = 5) {
             _id: 0,
             title: 1,
             url: 1,
+            pageType: 1,
             text: 1,
             score: { $meta: 'vectorSearchScore' }
           }
@@ -239,6 +290,7 @@ export async function searchIndex(query, limit = 5) {
     return {
       title: chunk.title,
       url: chunk.url,
+      pageType: chunk.pageType || 'page',
       text: chunk.text,
       score: score
     };

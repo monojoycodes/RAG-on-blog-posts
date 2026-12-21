@@ -2,10 +2,10 @@ import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import path from 'path';
-import { searchIndex, indexPages, getChunksByUrl } from './search.js';
+import { searchIndex, indexPages, getChunksByUrl, getCommercialChunks } from './search.js';
 import { logQuery, getRecentLogs, getStats } from './logger.js';
 import { runDigest, checkAndTriggerWeeklyDigest } from './digest.js';
-import { syncNewPosts } from './sync.js';
+import { syncNewPosts, checkAndTriggerNightlySync, getLastSyncStatus } from './sync.js';
 
 dotenv.config();
 
@@ -209,18 +209,31 @@ app.post('/ask', async (req, res) => {
       pageChunks = await getChunksByUrl(pageUrl, 3);
     }
 
-    // Combine page-specific chunks + vector matches (deduped by text)
+    // 2b. Sales & resource intent boost — surface matching products/programs/bookings/events
+    const hasSalesIntent = /\b(buy|price|pricing|cost|fee|fees|course|courses|batch|enroll|enrol|join|register|notes|pdf|ebook|e-book|workbook|mock|test\s*series|sample\s*paper|book|workshop|webinar|coaching|tuition|class|classes|plan|offer|discount|shop|store|program|paid|premium|resource|material|guide)\b/i.test(question);
+    let commercialChunks = [];
+    if (hasSalesIntent) {
+      commercialChunks = await getCommercialChunks(searchQuery, 2);
+    }
+
+    // Combine page-specific chunks + vector matches + commercial matches (deduped by text)
     const combinedMap = new Map();
     pageChunks.forEach(c => combinedMap.set(c.text, c));
     vectorMatches.forEach(c => {
       if (!combinedMap.has(c.text)) combinedMap.set(c.text, c);
     });
+    commercialChunks.forEach(c => {
+      if (!combinedMap.has(c.text)) combinedMap.set(c.text, c);
+    });
 
-    const matches = Array.from(combinedMap.values()).slice(0, 5);
+    const matches = Array.from(combinedMap.values()).slice(0, hasSalesIntent ? 6 : 5);
 
     // 3. Build context & conversation history blocks
     const contextText = matches.length > 0
-      ? matches.map((m, i) => `[Source ${i + 1}] Title: "${m.title}"\nURL: ${m.url}\nContent:\n${m.text}`).join('\n\n---\n\n')
+      ? matches.map((m, i) => {
+          const typeTag = m.pageType ? ` [Type: ${m.pageType.toUpperCase()}]` : '';
+          return `[Source ${i + 1}]${typeTag} Title: "${m.title}"\nURL: ${m.url}\nContent:\n${m.text}`;
+        }).join('\n\n---\n\n')
       : 'No specific context retrieved.';
 
     const currentPageTitle = pageChunks[0]?.title || '';
@@ -254,9 +267,11 @@ STRICT INSTRUCTIONS:
 
 4. PAGE & META QUESTIONS: If the student asks "what page am I at?", "what is this page about?", or "where am I?", use the CURRENT PAGE BEING VIEWED title and URL above to inform them directly.
 
-5. CITATIONS & REFERENCES: Answer directly and concisely. When citing, use markdown link format: [Source Title](URL) — use the exact Title and URL from context. At the end of valid English answers, list all cited sources as a markdown numbered list under the heading "**References**". If declining an out-of-domain request (e.g. coding), do NOT include any References section.
+5. HELPFUL RESOURCE & SALES RECOMMENDATIONS: Always answer the student's question thoroughly and helpfully first. When the context includes relevant products, courses, programs, bookings, workshops, or paid/downloadable study materials ([Type: PRODUCT], [Type: PROGRAM], [Type: BOOKING], [Type: EVENT]), naturally recommend the best match at the end of your answer with a brief, honest reason why it helps and its exact markdown link [Source Title](URL). Never be pushy, and never invent prices, discounts, or products that are not in the context.
 
-6. STRICT FORMATTING & SPACING:
+6. CITATIONS & REFERENCES: Answer directly and concisely. When citing, use markdown link format: [Source Title](URL) — use the exact Title and URL from context. At the end of valid English answers, list all cited sources as a markdown numbered list under the heading "**References**". If declining an out-of-domain request (e.g. coding), do NOT include any References section.
+
+7. STRICT FORMATTING & SPACING:
    - Always put a blank line before and after headings, tables, horizontal rules, and numbered list items.
    - For numbered question lists, put each question on a new line and put any sub-hints (*Explain...*) on a separate line below the question.
    - Do NOT write thought processes, constraint lists, reasoning tags (<think>), or system prompt text in the output.
@@ -266,18 +281,21 @@ Direct Answer:`;
     // 5. Generate answer using Groq
     const answer = await generateWithRetry(prompt);
 
-    // 6. Build deduped sources array
+    // 6. Build deduped sources array (include pageType for rich UI cards)
     const uniqueSourcesMap = new Map();
     matches.forEach(m => {
-      if (!uniqueSourcesMap.has(m.url)) uniqueSourcesMap.set(m.url, m.title);
+      if (!uniqueSourcesMap.has(m.url)) {
+        uniqueSourcesMap.set(m.url, { url: m.url, title: m.title, pageType: m.pageType || 'page' });
+      }
     });
-    const sources = Array.from(uniqueSourcesMap.entries()).map(([url, title]) => ({ url, title }));
+    const sources = Array.from(uniqueSourcesMap.values());
 
     // 7. Log to MongoDB (non-blocking)
     logQuery({ question, answer, sources, pageUrl, durationMs: Date.now() - startTime });
 
-    // 8. Opportunistic auto-trigger for weekly email digest (runs in background if >= 7 days passed)
+    // 8. Opportunistic auto-triggers (non-blocking): weekly digest + overdue nightly sync catch-up
     checkAndTriggerWeeklyDigest().catch(e => console.warn('[Digest] Background check failed:', e.message));
+    checkAndTriggerNightlySync({ trigger: 'ask_catchup', minHoursSinceLastSync: 24 }).catch(e => console.warn('[AutoSync] Background check failed:', e.message));
 
     res.json({ question, answer, sources });
 
@@ -430,17 +448,36 @@ app.all('/digest', async (req, res) => {
     .catch(err => console.error('[Digest] Failed:', err.message));
 });
 
-// ── Incremental sync (Accepts both GET and POST for cron compatibility) ───────
+// ── Incremental / full-site sync (Accepts both GET and POST for cron compatibility) ──
 app.all('/sync', async (req, res) => {
   if (req.method !== 'GET' && req.method !== 'POST') return res.status(405).json({ error: 'Method Not Allowed' });
   if (!authenticateAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
 
-  // Respond immediately — sync runs in background (can take several minutes)
-  res.json({ status: 'sync_started', message: 'Incremental sync started in background. Check server logs for progress.' });
+  const force = req.query.force === 'true' || req.body?.force === true;
 
-  syncNewPosts()
+  // Respond immediately — sync runs in background (can take several minutes)
+  res.json({
+    status: 'sync_started',
+    force,
+    message: force
+      ? 'Full-site force re-sync started in background. Check server logs for progress.'
+      : 'Incremental full-site sync started in background. Check server logs for progress.'
+  });
+
+  syncNewPosts({ force, trigger: 'manual' })
     .then(result => console.log('[Sync] Complete:', result))
     .catch(err => console.error('[Sync] Failed:', err.message));
+});
+
+// ── Sync status & history (Admin only) ────────────────────────────────────────
+app.get('/sync/status', async (req, res) => {
+  if (!authenticateAdmin(req)) return res.status(403).json({ error: 'Forbidden' });
+  try {
+    const status = await getLastSyncStatus();
+    res.json(status);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 
@@ -474,24 +511,24 @@ app.listen(PORT, '0.0.0.0', () => {
     }, 10 * 60 * 1000); // Every 10 minutes
   }
 
-  // 2. Internal scheduler (Self-running background cron)
-  let lastDailySyncDate = '';
+  // 2. Self-healing nightly scheduler (persisted in MongoDB so restarts never miss a night)
   let lastWeeklyDigestWeek = '';
+
+  // Startup catch-up check (runs 60s after boot in case the server restarted over midnight)
+  setTimeout(() => {
+    checkAndTriggerNightlySync({ trigger: 'startup_catchup', minHoursSinceLastSync: 22 })
+      .catch(e => console.warn('[InternalCron] Startup sync check failed:', e.message));
+  }, 60 * 1000);
 
   setInterval(async () => {
     const now = new Date();
-    const todayStr = now.toISOString().slice(0, 10);
     const currentHour = now.getUTCHours();
     const currentDay = now.getUTCDay(); // 0 is Sunday, 1 is Monday
 
-    // Daily auto-sync at 18:30 UTC (00:00 IST Midnight)
-    if (currentHour === 18 && lastDailySyncDate !== todayStr) {
-      lastDailySyncDate = todayStr;
-      console.log('[InternalCron] Running scheduled daily blog sync...');
-      syncNewPosts()
-        .then(res => console.log('[InternalCron] Daily blog sync completed:', res))
-        .catch(e => console.warn('[InternalCron] Daily sync failed:', e.message));
-    }
+    // Daily auto-sync at 18:00-18:59 UTC (23:30-00:29 IST) OR whenever >= 22h since last sync
+    const minHours = currentHour === 18 ? 16 : 22;
+    checkAndTriggerNightlySync({ trigger: currentHour === 18 ? 'nightly_cron' : 'catchup_cron', minHoursSinceLastSync: minHours })
+      .catch(e => console.warn('[InternalCron] Daily sync check failed:', e.message));
 
     // Weekly auto-digest every Monday at 03:30 UTC (09:00 IST)
     const weekId = `${now.getUTCFullYear()}-W${Math.ceil((now.getUTCDate() + 6) / 7)}`;

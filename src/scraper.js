@@ -145,10 +145,19 @@ function extractContentFromHtml(html, url) {
   });
 
   const fullText = contentParts.join('\n\n');
+  const lowerUrl = (url || '').toLowerCase();
+  const pageType = lowerUrl.includes('/post/') ? 'blog'
+    : (lowerUrl.includes('/product-page/') || lowerUrl.includes('/shop') || lowerUrl.includes('/store')) ? 'product'
+    : (lowerUrl.includes('/online-program') || lowerUrl.includes('/challenge-page/') || lowerUrl.includes('/course') || lowerUrl.includes('/pricing-plans')) ? 'program'
+    : (lowerUrl.includes('/booking-') || lowerUrl.includes('/service-page/') || lowerUrl.includes('/book-online')) ? 'booking'
+    : (lowerUrl.includes('/event-details/') || lowerUrl.includes('/events/')) ? 'event'
+    : 'page';
+
   return {
     url,
     title,
     description,
+    pageType,
     content: fullText,
     charCount: fullText.length,
     scrapedAt: new Date().toISOString()
@@ -178,15 +187,12 @@ async function scrapeWebsite() {
   defaultPages.forEach(url => uniqueUrls.add(url));
 
   const allUrls = Array.from(uniqueUrls).filter(url => {
-    const isExcluded = url.includes('/product-page/') || 
-                       url.includes('/booking-') || 
-                       url.includes('/account/') || 
-                       url.includes('/members/') || 
-                       url.includes('/cart') ||
-                       url.includes('/event-details/');
+    const lower = url.toLowerCase();
+    const isExcluded = ['/account/', '/members', '/cart', '/checkout', '/thank-you', '/paywall', '/private-page', '/payment-request-page', '/blank-3', '/search']
+      .some(p => lower.includes(p));
     return !isExcluded;
   });
-  console.log(`Total filtered URLs to scrape: ${allUrls.length}`);
+  console.log(`Total public URLs to scrape: ${allUrls.length}`);
   
   // Filter and show summary of blog posts vs other pages
   const blogUrls = allUrls.filter(url => url.includes('/post'));
