@@ -743,11 +743,14 @@
   // Conversation memory tracking (last 6 turns)
   const chatHistory = [];
 
-  // Listen for parent page URL sent from Wix launcher via postMessage
-  let detectedPageUrl = document.referrer || null;
+  // Listen for parent page URL & title sent from Wix launcher via query params, postMessage, or referrer
+  const urlParams = new URLSearchParams(window.location.search);
+  let detectedPageUrl = urlParams.get('pageUrl') || document.referrer || null;
+  let detectedPageTitle = urlParams.get('pageTitle') || '';
   window.addEventListener('message', (e) => {
-    if (e.data && e.data.type === 'EWD_PAGE_URL' && e.data.url) {
-      detectedPageUrl = e.data.url;
+    if (e.data && e.data.type === 'EWD_PAGE_URL') {
+      if (e.data.url) detectedPageUrl = e.data.url;
+      if (typeof e.data.title === 'string') detectedPageTitle = e.data.title;
     }
   });
 
@@ -764,11 +767,15 @@
     showTyping();
 
     try {
-      // Use URL received via postMessage (or document.referrer fallback)
+      // Use URL received via postMessage / query param (or document.referrer fallback)
       let pageUrl = detectedPageUrl;
+      let pageTitle = detectedPageTitle;
       try {
         if (!pageUrl && window.parent && window.parent.location) {
           pageUrl = window.parent.location.href;
+        }
+        if (!pageTitle && window.parent && window.parent.document) {
+          pageTitle = window.parent.document.title || '';
         }
       } catch (_) {}
 
@@ -778,7 +785,7 @@
       const res = await fetch(`${BACKEND_URL}/ask`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question, pageUrl, history: historySnapshot }),
+        body: JSON.stringify({ question, pageUrl, pageTitle, history: historySnapshot }),
       });
       const data = await res.json();
       removeTyping();

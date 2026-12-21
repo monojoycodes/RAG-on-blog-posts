@@ -162,7 +162,8 @@
       if (iframe && iframe.contentWindow) {
         iframe.contentWindow.postMessage({
           type: 'EWD_PAGE_URL',
-          url: window.location.href
+          url: window.location.href,
+          title: document.title || ''
         }, '*');
       }
     }
@@ -170,7 +171,8 @@
     function openPanel() {
       if (!iframeLoaded) {
         var iframe = document.createElement('iframe');
-        iframe.src = WIDGET_URL;
+        var sep = WIDGET_URL.indexOf('?') === -1 ? '?' : '&';
+        iframe.src = WIDGET_URL + sep + 'pageUrl=' + encodeURIComponent(window.location.href) + '&pageTitle=' + encodeURIComponent(document.title || '');
         iframe.allow = 'clipboard-write';
         iframe.title = 'English AI Tutor';
         iframe.onload = function() {
@@ -187,6 +189,18 @@
       notifDot.style.display = 'none';
       isOpen = true;
     }
+
+    // Keep iframe updated during Wix SPA navigation (URL changes without full reload)
+    var lastSentUrl = window.location.href;
+    function checkRouteChange() {
+      if (window.location.href !== lastSentUrl) {
+        lastSentUrl = window.location.href;
+        if (iframeLoaded) sendUrlToIframe();
+      }
+    }
+    window.addEventListener('popstate', checkRouteChange);
+    window.addEventListener('hashchange', checkRouteChange);
+    setInterval(checkRouteChange, 1500);
 
     function closePanel() {
       panel.classList.remove('open');
